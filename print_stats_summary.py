@@ -3,14 +3,16 @@ import sys
 import json
 import argparse
 from pathlib import Path
-from typing import Literal
+from typing import Literal, Optional
 from pydantic import BaseModel
+
+
+INDEX_FILENAME = "index.jsonl"
 
 
 def check_date_range(file: Path, date_start: str, date_end: str):
     """判断日志是否符合筛选日期"""
     file_date = file.name.split('_')[0]
-    # print(f"{file_date=}")
     return True if date_start <= file_date <= date_end else False
 
 
@@ -22,11 +24,6 @@ def find_first_key_value(obj, target_key, value_type):
     """
     if isinstance(obj, dict):
         for key, value in obj.items():
-            # print(f"{key=}", file=sys.stderr)
-            # print(f"{value=}", file=sys.stderr)
-            # print(f"{type(value)=}", file=sys.stderr)
-            # print(f"{value_type=}", file=sys.stderr)
-            # print("-"*66, file=sys.stderr)
             if key == target_key and isinstance(value, value_type):
                 if value_type == str:
                     return value
@@ -38,7 +35,6 @@ def find_first_key_value(obj, target_key, value_type):
                     return result
     elif isinstance(obj, list):
         for item in obj:
-            # print(f"{item=}", file=sys.stderr)
             if isinstance(item, (dict, list)):
                 result = find_first_key_value(item, target_key, value_type)
                 if result is not None:
@@ -48,96 +44,163 @@ def find_first_key_value(obj, target_key, value_type):
 
 class DataItem(BaseModel):
     """对应 /statistic 返回的 data 列表中的单个记录"""
-    model: str  # 模型名称，例如 "test1"
-    date_start: str  # 起始日期，格式为 YYYY-MM-DD
-    date_end: str  # 结束日期，格式为 YYYY-MM-DD
-    status: Literal['success', 'error']  # 状态，限定为 success 或 error
-    count: int = 0  # 请求次数
-    input_token_num: int = 0  # 输入 token 数
-    output_token_num: int = 0  # 输出 token 数
+    model: str
+    date_start: str
+    date_end: str
+    status: Literal['success', 'error']
+    count: int = 0
+    input_token_num: int = 0
+    output_token_num: int = 0
 
 
 class SummaryItem(BaseModel):
     """对应 /statistic 返回的 summary 列表中的单个汇总项"""
-    count: int = 0  # 该状态下的总记录数
-    status: Literal['success', 'error']  # 状态，与 data 中的 status 对应
-    total_input: int = 0  # 该状态下的总输入 token 数
-    total_output: int = 0  # 该状态下的总输出 token 数
+    count: int = 0
+    status: Literal['success', 'error']
+    total_input: int = 0
+    total_output: int = 0
 
 
 def find_files(filter_suffix="*-res.json"):
     for _dir in os.listdir():
         if os.path.isdir(_dir) and _dir.startswith("logs_"):
             for file in Path(_dir).rglob(filter_suffix):
-                # print(file)
                 yield file
+
+
+def _load_index_file(index_path: str) -> Optional[list]:
+    """从 index.jsonl 加载条目。文件不存在时返回 None。"""
+    if not os.path.exists(index_path):
+        return None
+    entries = []
+    with open(index_path, "r", encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                entries.append(json.loads(line))
+            except json.JSONDecodeError:
+                pass
+    return entries
+
+
+def _collect_index_files() -> list[Path]:
+    """收集所有 logs_* 目录下的 index.jsonl。"""
+    index_files: list[Path] = []
+    for d in os.listdir():
+        if os.path.isdir(d) and d.startswith("logs_"):
+            idx = Path(d) / INDEX_FILENAME
+            if idx.is_file():
+                index_files.append(idx)
+    return index_files
+
+
+def _aggregate_index_entries(entries, model_filter, date_start, date_end, status, model_count_data):
+    """将 index 条目聚合到 model_count_data 字典中。"""
+    for entry in entries:
+        entry_date = entry.get("ts", "")[:10]
+        if not (date_start <= entry_date <= date_end):
+            continue
+
+        _model = entry.get("model", "") or ""
+        if not _model:
+            continue
+
+        if model_filter and _model.lower() not in model_filter.lower():
+            continue
+
+        tok_in = entry.get("tok_in", 0) or 0
+        tok_out = entry.get("tok_out", 0) or 0
+
+        is_success = bool(entry.get("success", False)) and tok_out > 0
+
+        if _model not in model_count_data:
+            model_count_data[_model] = {
+                "success": DataItem(model=_model, date_start=date_start, date_end=date_end, status="success"),
+                "error": DataItem(model=_model, date_start=date_start, date_end=date_end, status="error"),
+            }
+
+        if status in ["全部", "成功"] and is_success:
+            model_count_data[_model]["success"].count += 1
+            model_count_data[_model]["success"].input_token_num += tok_in
+            model_count_data[_model]["success"].output_token_num += tok_out
+        elif status in ["全部", "失败"] and not is_success:
+            model_count_data[_model]["error"].count += 1
+            model_count_data[_model]["error"].input_token_num += tok_in
 
 
 def statistic_tokens(model: str = '', date_start: str = '', date_end: str = '', status: str = '全部', **kwargs) -> dict:
     """
-    统计token数
+    统计token数。优先从 index.jsonl 快速加载，不存在时降级扫描 res 文件。
     :param model: 过滤模型，忽略大小写，多个模型用,拼接
     :param date_start: 过滤日期-开启，格式YYYY-MM-DD
     :param date_end: 过滤日期-结束，格式YYYY-MM-DD
     :param status: 过滤状态: 全部、成功、失败
     :return: dict
     """
+    if not date_start:
+        date_start = '2000-01-01'
+    if not date_end:
+        date_end = '9999-12-31'
+
     model_count_data = dict()
     res_data = list()
 
-    for file in find_files():
-        # 筛选符合日期的日志文件
-        if not check_date_range(file, date_start, date_end):
-            continue
-        with open(file, 'r', encoding='utf8') as f:
-            raw_data = f.read()
-        try:
-            data = json.loads(raw_data)
-        except Exception as e:
-            print(f"{file} json load error: {e}", file=sys.stderr)
-            continue
-        # print(f"{data=}")
-        _model = find_first_key_value(data, 'model', str)
-        if not isinstance(_model, str):
-            continue
-        # 筛选符合模型要求的日志
-        if len(model) > 0 and _model.lower() not in model.lower():
-            continue
-        if _model in model_count_data:
-            info_success = model_count_data[_model]['success']
-            info_error = model_count_data[_model]['error']
-        else:
-            info_success = DataItem(model=_model, date_start=date_start, date_end=date_end, status="success")
-            info_error = DataItem(model=_model, date_start=date_start, date_end=date_end, status="error")
+    # ---- 快速路径：index.jsonl ----
+    index_files = _collect_index_files()
+    if index_files:
+        for index_file in index_files:
+            entries = _load_index_file(str(index_file))
+            if entries is not None:
+                _aggregate_index_entries(entries, model, date_start, date_end, status, model_count_data)
+    else:
+        # ---- 降级路径：扫描所有 res 文件 ----
+        for file in find_files():
+            if not check_date_range(file, date_start, date_end):
+                continue
+            with open(file, 'r', encoding='utf8') as f:
+                raw_data = f.read()
+            try:
+                data = json.loads(raw_data)
+            except Exception as e:
+                print(f"{file} json load error: {e}", file=sys.stderr)
+                continue
+            _model = find_first_key_value(data, 'model', str)
+            if not isinstance(_model, str):
+                continue
+            if len(model) > 0 and _model.lower() not in model.lower():
+                continue
 
-        token_key_in = ['input_tokens', 'prompt_tokens']
-        # 输入token数
-        for key_in in token_key_in:
-            token_in = find_first_key_value(data, key_in, int)
-            if token_in:
-                break
-        else:
-            token_in = 0
-        # 输出token数
-        token_key_out = ['output_tokens', 'completion_tokens']
-        for key_out in token_key_out:
-            token_out = find_first_key_value(data, key_out, int)
-            if token_out:
-                break
-        else:
-            token_out = 0
+            if _model not in model_count_data:
+                model_count_data[_model] = {
+                    "success": DataItem(model=_model, date_start=date_start, date_end=date_end, status="success"),
+                    "error": DataItem(model=_model, date_start=date_start, date_end=date_end, status="error"),
+                }
 
-        # 局部汇总
-        if status in ["全部", "成功"] and token_out > 0:  # 成功的情况
-            info_success.count += 1
-            info_success.input_token_num += token_in
-            info_success.output_token_num += token_out
-        elif status in ["全部", "失败"] and token_out == 0:  # 失败的情况
-            info_error.count += 1
-            info_error.input_token_num += token_in
+            token_key_in = ['input_tokens', 'prompt_tokens']
+            for key_in in token_key_in:
+                token_in = find_first_key_value(data, key_in, int)
+                if token_in:
+                    break
+            else:
+                token_in = 0
 
-        # 汇总到全局
-        model_count_data[_model] = {'success': info_success, 'error': info_error}
+            token_key_out = ['output_tokens', 'completion_tokens']
+            for key_out in token_key_out:
+                token_out = find_first_key_value(data, key_out, int)
+                if token_out:
+                    break
+            else:
+                token_out = 0
+
+            if status in ["全部", "成功"] and token_out > 0:
+                model_count_data[_model]["success"].count += 1
+                model_count_data[_model]["success"].input_token_num += token_in
+                model_count_data[_model]["success"].output_token_num += token_out
+            elif status in ["全部", "失败"] and token_out == 0:
+                model_count_data[_model]["error"].count += 1
+                model_count_data[_model]["error"].input_token_num += token_in
 
     for key, val in model_count_data.items():
         if val['success'].count > 0:
@@ -145,7 +208,6 @@ def statistic_tokens(model: str = '', date_start: str = '', date_end: str = '', 
         if val['error'].count > 0:
             res_data.append(val['error'].model_dump())
 
-    # 全局汇总到摘要
     summary_success = SummaryItem(status="success")
     summary_error = SummaryItem(status="error")
     for data in res_data:
@@ -159,26 +221,6 @@ def statistic_tokens(model: str = '', date_start: str = '', date_end: str = '', 
             summary_error.total_output += data['output_token_num']
 
     res = {"data": res_data, "summary": [summary_success.model_dump(), summary_error.model_dump()]}
-    # print(res)
-
-    # fake data
-    # res = {
-    #     "data": [
-    #         {"model": "test1", "date_start": "2025-03-01", "date_end": "2025-03-31", "status": "success", "count": 1000,
-    #          "input_token_num": 1200, "output_token_num": 450},
-    #         # {"model": "test1", "date_start": "2025-03-01", "date_end": "2025-03-31", "status": "error", "count": 10,
-    #         #  "input_token_num": 120, "output_token_num": 0},
-    #         {"model": "test2", "date_start": "2026-03-01", "date_end": "2026-03-09", "status": "success", "count": 800,
-    #          "input_token_num": 1500, "output_token_num": 777},
-    #         # {"model": "test2", "date_start": "2026-03-01", "date_end": "2026-03-09", "status": "error", "count": 8,
-    #         #  "input_token_num": 150, "output_token_num": 0},
-    #     ],
-    #     "summary": [
-    #         {"count": 1800, "status": "success", "total_input": 2700, "total_output": 1227},
-    #         # {"count": 10, "status": "error", "total_input": 120, "total_output": 0},
-    #         # {"count": 1010, "status": "error", "total_input": 3120, "total_output": 1200},
-    #     ]
-    # }
 
     print_log = f"""
 ================================================================================
@@ -193,7 +235,6 @@ API 调用统计摘要
 按模型统计:
 --------------------------------------------------------------------------------
 """
-    # claude-sonnet-4-20250514: 调用 10 次, 输入 500, 输出 1,200, 总计 1,700 tokens
     for key, val in model_count_data.items():
         if val['success'].count > 0:
             _count = val['success'].count
@@ -216,7 +257,4 @@ if __name__ == '__main__':
     parser.add_argument("--status", "-t", type=str, default="全部", help="过滤状态: 全部、成功、失败")
     args = parser.parse_args()
 
-    # args.date_start = '2026-03-10'
-    # args.date_end = '2026-03-10'
-    # print(args.__dict__)
     statistic_tokens(**args.__dict__)
